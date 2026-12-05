@@ -153,12 +153,15 @@ class DummyReader:
     async def read(self, n):
         if self.raise_on_read:
             raise asyncio.TimeoutError("timeout")
-        return self.response_bytes
+        # Behave like a stream: return the data once, then EOF.
+        data, self.response_bytes = self.response_bytes, b""
+        return data
 
 
 class DummyWriter:
     def __init__(self):
         self.data = b""
+        self.closed = False
 
     def write(self, data):
         self.data += data
@@ -167,7 +170,7 @@ class DummyWriter:
         pass
 
     def close(self):
-        pass
+        self.closed = True
 
     async def wait_closed(self):
         pass
@@ -241,3 +244,83 @@ async def test_async_send_http_request_timeout(monkeypatch):
         await su.async_send_http_request(
             "127.0.0.1", su.DEFAULT_PORT, "GET / HTTP/1.1\r\n\r\n", timeout=5
         )
+
+
+class ChunkedReader:
+    """Returns the response in several chunks, like a slow TCP stream."""
+
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    async def read(self, n):
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+@pytest.mark.asyncio
+async def test_async_send_http_request_closes_socket_on_read_timeout(monkeypatch):
+    writer = DummyWriter()
+
+    async def open_connection(ip, port):
+        return DummyReader(b"", raise_on_read=True), writer
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await su.async_send_http_request(
+            "127.0.0.1", su.DEFAULT_PORT, "GET / HTTP/1.1\r\n\r\n", timeout=1
+        )
+    assert writer.closed
+
+
+@pytest.mark.asyncio
+async def test_async_send_http_request_reads_full_body(monkeypatch):
+    body = "x" * 3000
+    raw = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n{body}"
+    raw = raw.encode("utf-8")
+    chunks = [raw[:1024], raw[1024:2048], raw[2048:]]
+
+    async def open_connection(ip, port):
+        return ChunkedReader(chunks), DummyWriter()
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+
+    headers, got = await su.async_send_http_request(
+        "127.0.0.1", su.DEFAULT_PORT, "GET / HTTP/1.1\r\n\r\n", timeout=5
+    )
+    assert got == body
+
+
+@pytest.mark.asyncio
+async def test_async_send_http_request_one_connection_per_host(monkeypatch):
+    active = 0
+    peak = 0
+
+    class SlowReader:
+        def __init__(self):
+            self.done = False
+
+        async def read(self, n):
+            nonlocal active
+            if self.done:
+                return b""
+            await asyncio.sleep(0.05)
+            self.done = True
+            active -= 1
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+    async def open_connection(ip, port):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        return SlowReader(), DummyWriter()
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    monkeypatch.setattr(su, "SOCKET_RELEASE_DELAY", 0)
+
+    await asyncio.gather(
+        *(
+            su.async_send_http_request("10.0.0.9", su.DEFAULT_PORT, "GET /", 5)
+            for _ in range(3)
+        )
+    )
+    assert peak == 1

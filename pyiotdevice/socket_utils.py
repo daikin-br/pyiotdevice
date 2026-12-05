@@ -6,6 +6,7 @@ parse the responses, and handle errors such as invalid data or timeouts.
 """
 
 import asyncio
+import contextlib
 import logging
 import socket
 
@@ -15,6 +16,63 @@ _LOGGER = logging.getLogger(__name__)
 
 # Define default port for ac communication
 DEFAULT_PORT = 15914
+
+# The Wi-Fi module only has a handful of sockets. Talk to each device one
+# connection at a time and give it a moment to release the socket afterwards.
+SOCKET_RELEASE_DELAY = 0.2
+_HOST_LOCKS: dict = {}
+
+
+def _get_host_lock(ip_address: str) -> asyncio.Lock:
+    """Return the lock that serializes connections to one device."""
+    lock = _HOST_LOCKS.get(ip_address)
+    if lock is None:
+        lock = _HOST_LOCKS[ip_address] = asyncio.Lock()
+    return lock
+
+
+def _response_complete(data: bytes) -> bool:
+    """Return True once headers and a body of Content-Length bytes arrived."""
+    head, sep, body = data.partition(b"\r\n\r\n")
+    if not sep:
+        return False
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            try:
+                return len(body) >= int(value.strip())
+            except ValueError:
+                return False
+    return False
+
+
+async def _async_read_response(reader, timeout: float) -> bytes:
+    """Read until the response is complete, EOF, or the timeout expires.
+
+    A single read(1024) can return a partial response, which then fails to
+    parse. If the timeout expires after some data arrived, return what we have
+    and let the caller validate it.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    data = b""
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            if data:
+                return data
+            raise asyncio.TimeoutError()
+        try:
+            chunk = await asyncio.wait_for(reader.read(4096), remaining)
+        except asyncio.TimeoutError:
+            if data:
+                return data
+            raise
+        if not chunk:
+            return data
+        data += chunk
+        if _response_complete(data):
+            return data
 
 
 def check_not_found_case(response: str) -> bool:
@@ -107,20 +165,25 @@ async def async_send_http_request(
         Exception: For other unexpected errors.
     """
     try:
-        _LOGGER.debug("Connecting to %s:%s...", ip_address, port)
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(ip_address, port), timeout
-        )
+        async with _get_host_lock(ip_address):
+            _LOGGER.debug("Connecting to %s:%s...", ip_address, port)
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip_address, port), timeout
+            )
+            try:
+                _LOGGER.debug("Sending request...")
+                writer.write(request_str.encode("utf-8"))
+                await writer.drain()
 
-        _LOGGER.debug("Sending request...")
-        writer.write(request_str.encode("utf-8"))
-        await writer.drain()
-
-        _LOGGER.debug("Receiving response...")
-        response_data = await asyncio.wait_for(reader.read(1024), timeout)
-
-        writer.close()
-        await writer.wait_closed()
+                _LOGGER.debug("Receiving response...")
+                response_data = await _async_read_response(reader, timeout)
+            finally:
+                # Always close the socket, also on timeout or error. Leaking it
+                # exhausts the module's sockets until the device stops answering.
+                writer.close()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(writer.wait_closed(), 2)
+            await asyncio.sleep(SOCKET_RELEASE_DELAY)
 
         response_text = response_data.decode("utf-8")
 
