@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import socket
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -201,14 +202,19 @@ async def dummy_open_connection_timeout(ip, port):
 
 
 @pytest.mark.asyncio
-async def test_async_send_http_request_success(monkeypatch):
-    monkeypatch.setattr(asyncio, "open_connection", dummy_open_connection_success)
+async def test_async_send_http_request_success(async_connection):
+    reader, writer = async_connection
 
     headers, body = await su.async_send_http_request(
         "127.0.0.1", su.DEFAULT_PORT, "GET / HTTP/1.1\r\n\r\n", timeout=5
     )
     assert headers == "HTTP/1.1 200 OK\r\nHeader: value"
     assert body == "Body"
+    reader.read.assert_awaited_once_with(1024)
+    writer.write.assert_called_once_with(b"GET / HTTP/1.1\r\n\r\n")
+    writer.drain.assert_awaited_once_with()
+    writer.close.assert_called_once_with()
+    writer.wait_closed.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -241,3 +247,128 @@ async def test_async_send_http_request_timeout(monkeypatch):
         await su.async_send_http_request(
             "127.0.0.1", su.DEFAULT_PORT, "GET / HTTP/1.1\r\n\r\n", timeout=5
         )
+
+
+@pytest.fixture
+def async_connection(monkeypatch):
+    reader = Mock(spec=DummyReader)
+    reader.read = AsyncMock(
+        return_value=b"HTTP/1.1 200 OK\r\nHeader: value\r\n\r\nBody"
+    )
+    writer = Mock(spec=DummyWriter)
+    writer.drain = AsyncMock()
+    writer.wait_closed = AsyncMock()
+    monkeypatch.setattr(
+        asyncio, "open_connection", AsyncMock(return_value=(reader, writer))
+    )
+    return reader, writer
+
+
+@pytest.mark.asyncio
+async def test_async_send_http_request_closes_on_read_timeout(async_connection):
+    reader, writer = async_connection
+
+    async def blocked_read(n):
+        assert n == 1024
+        await asyncio.Event().wait()
+
+    reader.read.side_effect = blocked_read
+    with pytest.raises(asyncio.TimeoutError):
+        await su.async_send_http_request("127.0.0.1", timeout=0.01)
+
+    writer.close.assert_called_once_with()
+    writer.wait_closed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "write", "drain"])
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_async_send_http_request_preserves_failure(
+    async_connection, operation, close_fails
+):
+    reader, writer = async_connection
+    error = OSError("communication failed")
+    target = reader if operation == "read" else writer
+    getattr(target, operation).side_effect = error
+    if close_fails:
+        writer.close.side_effect = OSError("cleanup failed")
+
+    with pytest.raises(OSError) as raised:
+        await su.async_send_http_request("127.0.0.1")
+
+    assert raised.value is error
+    writer.close.assert_called_once_with()
+    writer.wait_closed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "drain"])
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_async_send_http_request_closes_on_cancellation(
+    async_connection, operation, close_fails
+):
+    reader, writer = async_connection
+    started = asyncio.Event()
+
+    async def blocked_operation(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    target = reader if operation == "read" else writer
+    getattr(target, operation).side_effect = blocked_operation
+    if close_fails:
+        writer.close.side_effect = OSError("cleanup failed")
+
+    task = asyncio.create_task(su.async_send_http_request("127.0.0.1"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+    finally:
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    writer.close.assert_called_once_with()
+    writer.wait_closed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["close", "wait_closed"])
+async def test_async_send_http_request_preserves_success_cleanup_error(
+    async_connection, operation
+):
+    _, writer = async_connection
+    error = OSError("cleanup failed")
+    getattr(writer, operation).side_effect = error
+
+    with pytest.raises(OSError) as raised:
+        await su.async_send_http_request("127.0.0.1")
+
+    assert raised.value is error
+    writer.close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_async_send_http_request_waits_for_successful_close(async_connection):
+    _, writer = async_connection
+    closing = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def wait_closed():
+        closing.set()
+        await closed.wait()
+
+    writer.wait_closed.side_effect = wait_closed
+    task = asyncio.create_task(su.async_send_http_request("127.0.0.1"))
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=1)
+        assert not task.done()
+    finally:
+        closed.set()
+        result = await asyncio.wait_for(task, timeout=1)
+
+    assert result == ("HTTP/1.1 200 OK\r\nHeader: value", "Body")
+    writer.close.assert_called_once_with()

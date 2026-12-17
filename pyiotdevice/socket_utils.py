@@ -112,15 +112,28 @@ async def async_send_http_request(
             asyncio.open_connection(ip_address, port), timeout
         )
 
-        _LOGGER.debug("Sending request...")
-        writer.write(request_str.encode("utf-8"))
-        await writer.drain()
+        response_received = False
+        try:
+            _LOGGER.debug("Sending request...")
+            writer.write(request_str.encode("utf-8"))
+            await writer.drain()
 
-        _LOGGER.debug("Receiving response...")
-        response_data = await asyncio.wait_for(reader.read(1024), timeout)
+            _LOGGER.debug("Receiving response...")
+            response_data = await asyncio.wait_for(reader.read(1024), timeout)
+            response_received = True
+        finally:
+            try:
+                writer.close()
+            # Any ordinary close error must preserve the active communication failure.
+            except Exception:  # pylint: disable=broad-exception-caught
+                if response_received:
+                    raise
+                _LOGGER.debug("Error closing failed connection.", exc_info=True)
 
-        writer.close()
-        await writer.wait_closed()
+            # Failed requests close without waiting, preserving errors and cancellation.
+            # Preserve the existing close wait and errors after a successful read.
+            if response_received:
+                await writer.wait_closed()
 
         response_text = response_data.decode("utf-8")
 
